@@ -123,69 +123,92 @@ func (a Results) Len() int           { return len(a) }
 func (a Results) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
 func (a Results) Less(i, j int) bool { return a[i].D < a[j].D }
 
+// lookupErrors collects the errors from individual server lookups, so that one
+// unreachable server doesn't prevent the others from being timed.
+type lookupErrors []error
+
+func (e lookupErrors) Error() string {
+	msgs := make([]string, len(e))
+	for i, err := range e {
+		msgs[i] = err.Error()
+	}
+	return strings.Join(msgs, "; ")
+}
+
+func (e lookupErrors) Unwrap() []error { return e }
+
+func (e lookupErrors) errOrNil() error {
+	if len(e) == 0 {
+		return nil
+	}
+	return e
+}
+
 func TimeDNSLookupServers(servers map[string]string) (map[string]time.Duration, error) {
 	times := make(map[string]time.Duration, len(servers))
+	var errs lookupErrors
 	for s := range servers {
 		t, err := TimeDNSLookup(s)
 		if err != nil {
-			return times, err
+			errs = append(errs, fmt.Errorf("%s: %w", s, err))
+			continue
 		}
 		times[s] = t
 	}
-	return times, nil
+	return times, errs.errOrNil()
 }
 
 func LookupServers(servers map[string]string) (Results, error) {
-	var r Results
-	times, err := TimeDNSLookupServers(servers)
-	if err != nil {
-		return nil, err
-	}
-	for s, t := range times {
-		r = append(r, Result{s, servers[s], t})
-	}
-	sort.Sort(r)
-	return r, nil
+	return LookupServersN(servers, 1)
 }
 
 func LookupServersN(servers map[string]string, n int) (Results, error) {
-	var r Results
 	var allTimes []map[string]time.Duration
+	var errs lookupErrors
 	for i := 0; i < n; i++ {
 		t, err := TimeDNSLookupServers(servers)
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
 		}
 		allTimes = append(allTimes, t)
 	}
-	times := make(map[string]time.Duration, len(servers))
-	for s := range servers {
-		sum := int64(0)
-		for i := 0; i < n; i++ {
-			sum += int64(allTimes[i][s])
+	return averageResults(servers, allTimes), errs.errOrNil()
+}
+
+func averageResults(servers map[string]string, allTimes []map[string]time.Duration) Results {
+	var r Results
+	for s, desc := range servers {
+		var sum time.Duration
+		var count int
+		for _, times := range allTimes {
+			if t, ok := times[s]; ok {
+				sum += t
+				count++
+			}
 		}
-		avg := sum / int64(n)
-		times[s] = time.Duration(avg)
-	}
-	for s, t := range times {
-		r = append(r, Result{s, servers[s], t})
+		if count == 0 {
+			continue
+		}
+		r = append(r, Result{s, desc, sum / time.Duration(count)})
 	}
 	sort.Sort(r)
-	return r, nil
+	return r
 }
 
 func TimeDNSLookupServersAvg(servers map[string]string, n int) (map[string]time.Duration, error) {
 	times := make(map[string]time.Duration, len(servers))
+	var errs lookupErrors
 	for i := 0; i < n; i++ {
 		for s := range servers {
 			t, err := TimeDNSLookup(s)
 			if err != nil {
-				return times, err
+				errs = append(errs, fmt.Errorf("%s: %w", s, err))
+				continue
 			}
 			times[s] = t
 		}
 	}
-	return times, nil
+	return times, errs.errOrNil()
 }
 
 var NTPServerMap = map[string]string{
@@ -226,8 +249,8 @@ var NTPServerMap = map[string]string{
 }
 
 func LookupNTPServersN(n int) (Results, error) {
-	var r Results
 	var allTimes []map[string]time.Duration
+	var errs lookupErrors
 	for i := 0; i < n; i++ {
 		if i > 0 {
 			// NTP Servers can throttle aggressively.
@@ -236,36 +259,25 @@ func LookupNTPServersN(n int) (Results, error) {
 		}
 		t, err := TimeNTPLookupServers()
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
 		}
 		allTimes = append(allTimes, t)
 	}
-	times := make(map[string]time.Duration, len(NTPServerMap))
-	for s := range NTPServerMap {
-		sum := int64(0)
-		for i := 0; i < n; i++ {
-			sum += int64(allTimes[i][s])
-		}
-		avg := sum / int64(n)
-		times[s] = time.Duration(avg)
-	}
-	for s, t := range times {
-		r = append(r, Result{s, NTPServerMap[s], t})
-	}
-	sort.Sort(r)
-	return r, nil
+	return averageResults(NTPServerMap, allTimes), errs.errOrNil()
 }
 
 func TimeNTPLookupServers() (map[string]time.Duration, error) {
 	times := make(map[string]time.Duration, len(NTPServerMap))
+	var errs lookupErrors
 	for s := range NTPServerMap {
 		t, err := TimeNTPLookup(s)
 		if err != nil {
-			return times, err
+			errs = append(errs, fmt.Errorf("%s: %w", s, err))
+			continue
 		}
 		times[s] = t
 	}
-	return times, nil
+	return times, errs.errOrNil()
 }
 
 func TimeNTPLookup(server string) (time.Duration, error) {
